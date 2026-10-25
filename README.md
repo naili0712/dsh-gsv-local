@@ -1,5 +1,9 @@
 # dsh-gsv-local
 
+> **AI 辅助声明**：本插件由 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 辅助创建
+> —— 代码、文档与内置音色素材均在与 DSH 的会话协作中产出，由仓库所有者审核后发布。
+> 使用前请自行验证是否适合你的环境。
+
 把**本机 GPT-SoVITS** 接进 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的语音插件。它是一层桥，不是一个完整的 TTS 引擎。
 
 装上之后：DSH 启动 → 它顺手把引擎拉起来 → 我答完话，浏览器把那句该说出口的话合成成语音播出来 → DSH 关掉，引擎一起退出，显存还回去。
