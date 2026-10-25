@@ -1,0 +1,46 @@
+{
+  "name": "dsh-gsv-local",
+  "version": "0.2.0",
+  "private": false,
+  "type": "module",
+  "description": "本地 GPT-SoVITS 发声：随 DSH 静默启停引擎，只念该说出口的那一句",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "tts",
+    "gpt-sovits",
+    "voice",
+    "local"
+  ],
+  "license": "MIT",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "scripts/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "check": "node --check index.js && node --check client.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
+    }
+  }
+}

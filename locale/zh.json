@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "本地发声（GPT-SoVITS）",
+    "description": "随 DSH 静默启停本机 GPT-SoVITS 引擎，并在 9881 提供 OpenAI 兼容的语音合成接口。"
+  }
+}

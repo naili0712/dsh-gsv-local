@@ -1,0 +1,30 @@
+# dsh-gsv-local：把本机 GPT-SoVITS 挂到 DSH 的生命周期上。
+#
+# 为什么要有这个插件：GPT-SoVITS 的 api_v2.py 只说 /tts，DSH 的客户端只说
+# OpenAI 的 /v1/audio/speech。中间缺一层翻译，而且引擎要跟着 DSH 一起启停，
+# 不能让人每次手动敲命令。
+#
+# 下面三项必须填，留空引擎起不来。请在你 profile 的 cordis.patch.yml 里按 id 覆盖，
+# 不要改这个文件 —— 装了新版本它会被覆盖掉。
+#
+#   - id: gsv-local
+#     config:
+#       runtimeDir: 'D:/path/to/GPT-SoVITS'
+#       refAudio: 'D:/path/to/voice.wav'
+#       promptText: '参考音频里逐字说的那句话'
+#
+- insert:
+    - id: gsv-local
+      name: 'dsh-gsv-local'
+      config:
+        # GPT-SoVITS 运行时根目录，里面要有 api_v2.py 和 runtime/python.exe
+        runtimeDir: ''
+        # 参考音频（8–10 秒单人干净录音），决定音色
+        refAudio: ''
+        # 参考音频里逐字说的内容，必须一字不差
+        promptText: ''
+        # 参考音频的语言 / 合成文本的语言
+        promptLang: ja
+        textLang: ja
+        enginePort: 9880
+        proxyPort: 9881

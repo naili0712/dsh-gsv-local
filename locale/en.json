@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Local Voice (GPT-SoVITS)",
+    "description": "Starts and stops the local GPT-SoVITS engine with DSH, and serves an OpenAI-compatible speech endpoint on port 9881."
+  }
+}

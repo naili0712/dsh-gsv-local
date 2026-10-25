@@ -1,0 +1,320 @@
+/**
+ * dsh-gsv-local —— 本机 GPT-SoVITS 发声。
+ *
+ * 干三件事，全部绑在 DSH 自己的生命周期上：
+ *   1. DSH 起来 → 静默拉起 api_v2.py（窗口隐藏），已经活着就复用
+ *   2. 在 9881 开一个 OpenAI 兼容的 /v1/audio/speech，翻译成 GPT-SoVITS 的 /tts
+ *   3. DSH 关掉 → 一并把引擎杀掉，显存还回去
+ *
+ * 为什么需要翻译层：GPT-SoVITS 只说 /tts（自己的参数名），DSH 侧的 TTS 客户端
+ * 只会说 OpenAI 的 /audio/speech。两套方言之间没有现成的桥。
+ */
+
+import { spawn, execFile } from 'node:child_process'
+import { createServer } from 'node:http'
+import { connect } from 'node:net'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+
+const DEFAULTS = {
+  // 空 = 必须由配置填。仓库里不留任何人的本机路径。
+  runtimeDir: '',
+  pythonExe: 'runtime/python.exe',
+  engineScript: 'api_v2.py',
+  configRel: 'GPT_SoVITS/configs/tts_infer_v5turbo.yaml',
+  refAudio: '',
+  promptText: '',
+  promptLang: 'ja',
+  textLang: 'ja',
+  enginePort: 9880,
+  proxyPort: 9881,
+  bootTimeoutMs: 180000,
+}
+
+/** 端口通不通。 */
+function probe(port, timeout = 800) {
+  return new Promise((resolve) => {
+    const socket = connect({ host: '127.0.0.1', port })
+    const done = (ok) => {
+      socket.removeAllListeners()
+      socket.destroy()
+      resolve(ok)
+    }
+    socket.once('connect', () => done(true))
+    socket.once('error', () => done(false))
+    socket.setTimeout(timeout, () => done(false))
+  })
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+/** 连它自己的孩子一起杀：api_v2 会起 worker，光 kill 父进程会留孤儿。 */
+function killTree(pid) {
+  if (!pid) return
+  try {
+    execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => {})
+  } catch {
+    /* 已经死了就算了 */
+  }
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => resolve(Buffer.concat(chunks)))
+    req.on('error', reject)
+  })
+}
+
+function json(res, code, value) {
+  const body = Buffer.from(JSON.stringify(value), 'utf8')
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': body.length })
+  res.end(body)
+}
+
+export const inject = ['webServer']
+
+export function apply(ctx, config) {
+  const cfg = { ...DEFAULTS, ...(config || {}) }
+  const runtimeDir = cfg.runtimeDir
+  const pythonPath = join(runtimeDir, cfg.pythonExe)
+  const scriptPath = join(runtimeDir, cfg.engineScript)
+
+  let child = null
+  let proxy = null
+  let disposed = false
+  const routesOff = []
+  const debugLog = []
+
+  function pushLog(entry) {
+    try {
+      debugLog.push({ at: new Date().toISOString(), ...entry })
+      if (debugLog.length > 80) debugLog.shift()
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /** 引擎没起就起，起了就等它可服务。返回人话状态。 */
+  async function ensureEngine() {
+    if (await probe(cfg.enginePort)) return { started: false, reason: '已在运行，直接复用' }
+    if (!existsSync(pythonPath)) return { started: false, error: `运行时不存在：${pythonPath}` }
+    if (!existsSync(scriptPath)) return { started: false, error: `引擎脚本不存在：${scriptPath}` }
+
+    child = spawn(
+      pythonPath,
+      [cfg.engineScript, '-a', '127.0.0.1', '-p', String(cfg.enginePort), '-c', cfg.configRel],
+      { cwd: runtimeDir, windowsHide: true, stdio: 'ignore', detached: false },
+    )
+    child.once('exit', () => {
+      child = null
+    })
+
+    const deadline = Date.now() + cfg.bootTimeoutMs
+    while (Date.now() < deadline && !disposed) {
+      if (await probe(cfg.enginePort)) return { started: true, reason: '已启动并加载完成' }
+      await sleep(1000)
+    }
+    return { started: true, error: `等待 ${cfg.bootTimeoutMs} ms 仍未就绪` }
+  }
+
+  /** OpenAI 兼容的 /v1/audio/speech → GPT-SoVITS /tts。 */
+  function startProxy() {
+    const server = createServer(async (req, res) => {
+      try {
+        const url = req.url || '/'
+
+        if (url.startsWith('/health')) {
+          const up = await probe(cfg.enginePort)
+          return json(res, 200, { ok: true, engine: up ? 'ready' : 'starting', enginePort: cfg.enginePort })
+        }
+
+        if (!url.startsWith('/v1/audio/speech')) {
+          return json(res, 404, { error: 'only /v1/audio/speech and /health are served here' })
+        }
+        if (req.method !== 'POST') return json(res, 405, { error: 'POST only' })
+
+        const raw = await readBody(req)
+        let body = {}
+        try {
+          body = raw.length ? JSON.parse(raw.toString('utf8')) : {}
+        } catch {
+          return json(res, 400, { error: 'body is not JSON' })
+        }
+
+        const text = String(body.input ?? body.text ?? '').trim()
+        if (!text) return json(res, 400, { error: 'missing input' })
+
+        const payload = {
+          text,
+          text_lang: cfg.textLang,
+          ref_audio_path: cfg.refAudio,
+          prompt_text: cfg.promptText,
+          prompt_lang: cfg.promptLang,
+          media_type: 'wav',
+          speed_factor: typeof body.speed === 'number' && body.speed > 0 ? body.speed : 1.0,
+        }
+
+        const upstream = await fetch(`http://127.0.0.1:${cfg.enginePort}/tts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        })
+        const buf = Buffer.from(await upstream.arrayBuffer())
+        if (!upstream.ok) {
+          res.writeHead(upstream.status, { 'Content-Type': 'application/json; charset=utf-8' })
+          return res.end(buf)
+        }
+        res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': buf.length })
+        res.end(buf)
+      } catch (error) {
+        json(res, 500, { error: String((error && error.message) || error) })
+      }
+    })
+
+    server.on('error', (error) => {
+      ctx.logger?.warn?.(`[gsv-local] 代理端口 ${cfg.proxyPort} 起不来：${error.message}`)
+    })
+    server.listen(cfg.proxyPort, '127.0.0.1')
+    return server
+  }
+
+  /** 把一段文字合成为 wav。代理路由和网页路由共用。 */
+  async function synthesize(text, speed) {
+    const payload = {
+      text,
+      text_lang: cfg.textLang,
+      ref_audio_path: cfg.refAudio,
+      prompt_text: cfg.promptText,
+      prompt_lang: cfg.promptLang,
+      media_type: 'wav',
+      speed_factor: typeof speed === 'number' && speed > 0 ? speed : 1.0,
+    }
+    const upstream = await fetch(`http://127.0.0.1:${cfg.enginePort}/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    const buf = Buffer.from(await upstream.arrayBuffer())
+    if (!upstream.ok) throw new Error(buf.toString('utf8').slice(0, 400) || `engine ${upstream.status}`)
+    return buf
+  }
+
+  ctx.effect(() => {
+    disposed = false
+
+    void ensureEngine().then((result) => {
+      if (result.error) ctx.logger?.warn?.(`[gsv-local] ${result.error}`)
+      else ctx.logger?.info?.(`[gsv-local] 引擎${result.started ? '启动' : '复用'}：${result.reason}`)
+    })
+
+    proxy = startProxy()
+
+    // 同源路由：浏览器半身不用跨端口，省掉 CORS
+    // 读会话需要 sessions 服务，注册路由需要 webServer，两者都等就绪再挂。
+    ctx.inject(['webServer', 'sessions'], (httpCtx) => {
+      const offLatest = httpCtx.webServer.register({
+        kind: 'exact',
+        path: '/dsh-gsv-local/latest-message',
+        handler: async (req, res) => {
+          try {
+            const url = new URL(req.url ?? '/', 'http://dsh-gsv-local')
+            const sessionId = (url.searchParams.get('sessionId') ?? '').trim()
+            if (!sessionId) return json(res, 400, { error: 'missing sessionId' })
+            const store = httpCtx.sessions
+            const session = typeof store?.get === 'function' ? store.get(sessionId) : undefined
+            if (!session || typeof session.deriveMessages !== 'function') {
+              return json(res, 404, { error: `session not found: ${sessionId}` })
+            }
+            const messages = session.deriveMessages()
+            for (let i = messages.length - 1; i >= 0; i--) {
+              const msg = messages[i]
+              if (!msg || msg.role !== 'assistant' || !Array.isArray(msg.content)) continue
+              const text = msg.content
+                .filter((b) => b && (b.type === 'text' || b.kind === 'text') && typeof b.text === 'string')
+                .map((b) => b.text)
+                .join('\n')
+                .trim()
+              if (text) return json(res, 200, { text: text.slice(0, 8000) })
+            }
+            return json(res, 404, { error: 'no assistant text' })
+          } catch (error) {
+            return json(res, 500, { error: String((error && error.message) || error) })
+          }
+        },
+      })
+
+      const offTts = httpCtx.webServer.register({
+        kind: 'exact',
+        path: '/dsh-gsv-local/tts',
+        handler: async (req, res) => {
+          if (req.method !== 'POST') return json(res, 405, { error: 'POST only' })
+          try {
+            const raw = await readBody(req)
+            let body = {}
+            try {
+              body = raw.length ? JSON.parse(raw.toString('utf8')) : {}
+            } catch {
+              return json(res, 400, { error: 'body is not JSON' })
+            }
+            const text = String(body.input ?? body.text ?? '').trim()
+            if (!text) return json(res, 400, { error: 'missing input' })
+            const buf = await synthesize(text, body.speed)
+            res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': buf.length })
+            res.end(buf)
+          } catch (error) {
+            return json(res, 500, { error: String((error && error.message) || error) })
+          }
+        },
+      })
+
+      const offLog = httpCtx.webServer.register({
+        kind: 'exact',
+        path: '/dsh-gsv-local/log',
+        handler: async (req, res) => {
+          if (req.method === 'POST') {
+            try {
+              const raw = await readBody(req)
+              const entry = raw.length ? JSON.parse(raw.toString('utf8')) : {}
+              pushLog(entry)
+            } catch {
+              /* 坏记录直接丢 */
+            }
+            return json(res, 200, { ok: true })
+          }
+          return json(res, 200, { entries: debugLog })
+        },
+      })
+
+      routesOff.push(() => {
+        try {
+          offLatest?.()
+          offLog?.()
+          offTts?.()
+        } catch {
+          /* ignore */
+        }
+      })
+    })
+
+    return () => {
+      disposed = true
+      for (const off of routesOff.splice(0)) {
+        try {
+          off()
+        } catch {
+          /* ignore */
+        }
+      }
+      try {
+        proxy?.close()
+      } catch {
+        /* ignore */
+      }
+      proxy = null
+      if (child && child.pid) killTree(child.pid)
+      child = null
+    }
+  })
+}

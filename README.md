@@ -1,0 +1,130 @@
+# dsh-gsv-local
+
+把**本机 GPT-SoVITS** 接进 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的语音插件。它是一层桥，不是一个完整的 TTS 引擎。
+
+装上之后：DSH 启动 → 它顺手把引擎拉起来 → 我答完话，浏览器把那句该说出口的话合成成语音播出来 → DSH 关掉，引擎一起退出，显存还回去。
+
+---
+
+## 它解决什么
+
+GPT-SoVITS 的 `api_v2.py` 只会说 `/tts`（自己的参数名），而 DSH 这边的 TTS 客户端只会说 OpenAI 的 `/v1/audio/speech`。两边方言不通。
+
+这个插件做三件事：
+
+1. **生命周期**：跟着 DSH 起停，引擎不常驻，不白占显存
+2. **翻译**：在 `9881` 开一个 OpenAI 兼容端点，把请求翻成 GPT-SoVITS 的 `/tts`
+3. **说话**：浏览器侧盯住「一轮对话结束」那一刻，挑出该念的那一句去合成、播放
+
+```
+DSH 启动 ──► 插件 ──► 拉起 api_v2.py (9880)
+                └──► 监听 9881（OpenAI 兼容）
+                                 ▲
+一轮对话结束 ──► client.js ──────┘  挑一行、合成、播放
+DSH 关闭 ──► 插件 ──► taskkill /T /F，引擎连带子进程一起退出
+```
+
+---
+
+## 它不是
+
+- 不是一个能独立工作的语音合成器。**没有 GPT-SoVITS 运行时，它什么也念不出来。**
+- 不打包任何模型权重。几十 GB 的东西不该塞进 git。
+- 不负责听写。听写请用 DSH 自带的语音输入插件。
+
+---
+
+## 安装
+
+```bash
+dsh plugin --profile <你的 profile> add /path/to/dsh-gsv-local
+```
+
+或从 profile 目录：
+
+```bash
+dsh plugin add dsh-gsv-local
+```
+
+装完重启 DSH。
+
+---
+
+## 配置（三个必填）
+
+编辑你的 profile 的 `cordis.patch.yml`，按 `id: gsv-local` 覆盖：
+
+```yaml
+- id: gsv-local
+  config:
+    runtimeDir: 'D:/path/to/GPT-SoVITS'   # 含 api_v2.py 的目录
+    refAudio: 'D:/path/to/voice.wav'      # 参考音频，决定音色
+    promptText: '参考音频里说的那句话'      # 逐字，差一个字音色就漂
+```
+
+| 字段 | 说明 |
+|---|---|
+| `runtimeDir` | GPT-SoVITS 运行时根目录，里面要有 `api_v2.py` 和 `runtime/python.exe` |
+| `refAudio` | 8–10 秒单人干净录音，决定克隆出来的音色 |
+| `promptText` | `refAudio` 里逐字说的内容，必须一字不差 |
+| `promptLang` | 参考音频的语言（`zh` / `ja` / `en`），默认 `ja` |
+| `textLang` | 合成文本的语言，默认 `ja` |
+| `enginePort` | 默认 `9880` |
+| `proxyPort` | 默认 `9881` |
+
+### 关于语言的坑
+
+`textLang` 必须和你要念的文本语言一致。**用日语模型念中文，汉字会被读成音读** —— 念出来不像日语，像机器出错。
+
+这也是为什么 client 只念 `〔声〕` 那一行：见下。
+
+---
+
+## 运行时从哪来
+
+GPT-SoVITS 本体请从上游取：
+
+- 项目主页：<https://github.com/RVC-Boss/GPT-SoVITS>
+- 权重（`s1v3.ckpt`、`gsv-v5-pretrained/s2Gv5*.pth`）在上游 releases / HuggingFace
+
+配置里的 `runtimeDir` 指向任何一份能跑 `api_v2.py` 的安装即可。它不必和本插件同目录。
+
+仓库里附了一个 `scripts/setup.mjs`，用来检查配置是否指向一个真能跑起来的运行时：
+
+```bash
+node scripts/setup.mjs
+```
+
+它只做检测和报告，不下载大文件 —— 几十 GB 的运行时该由你决定装在哪、用哪个版本。
+
+---
+
+## 说什么由谁决定
+
+浏览器侧**不念整篇回复**。它只认一行：
+
+```
+〔声〕これで、ちゃんと喋れるよ。
+〔译〕这样就能好好说话了。
+```
+
+- `〔声〕` 那一行被送去合成，其余一律不念
+- `〔译〕` 是给人看的，不参与合成
+- 没有 `〔声〕` 行 → 这一轮不出声
+
+这条约定是刻意的：三分钟的路径、表格和数字读出来只是噪音；而日语模型也念不了中文正文。
+
+---
+
+## 已知限制
+
+- **只在 Windows 上验证过**（`taskkill /T /F`、`windowsHide`）。理论上 macOS / Linux 可行，但没测。
+- 引擎加载约 20–30 秒。这段时间 DSH 已经能用，只是第一句话要等。
+- DSH 如果是**崩溃**退出而不是正常关闭，引擎进程可能残留。下次启动时插件会检测端口，已在跑就直接复用，不会起第二个。
+- 参考音频的质量直接决定音色像不像。没有第二次机会。
+
+---
+
+## 许可
+
+MIT。`client.js` 里挑选发声行的规则思路参考了社区里同类插件的做法，实现是独立的。

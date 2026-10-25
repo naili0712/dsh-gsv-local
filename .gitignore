@@ -1,0 +1,8 @@
+node_modules/
+lib/
+*.log
+.env
+*.wav
+*.mp3
+.DS_Store
+Thumbs.db
