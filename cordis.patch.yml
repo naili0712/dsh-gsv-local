@@ -4,24 +4,30 @@
 # OpenAI 的 /v1/audio/speech。中间缺一层翻译，而且引擎要跟着 DSH 一起启停，
 # 不能让人每次手动敲命令。
 #
-# 下面三项必须填，留空引擎起不来。请在你 profile 的 cordis.patch.yml 里按 id 覆盖，
-# 不要改这个文件 —— 装了新版本它会被覆盖掉。
+# 只有 runtimeDir 是必填的。refAudio / promptText 留空时，用包内自带的默认音色
+# （见 assets/default-voice/NOTICE.md），装上就能说话。要换成自己的声音时，
+# 才填这两项，而且必须成对。
+#
+# 需要覆盖时，请在你 profile 的 cordis.patch.yml 里按 id 覆盖，不要改这个文件
+# —— 装了新版本它会被覆盖掉。
 #
 #   - id: gsv-local
 #     config:
 #       runtimeDir: 'D:/path/to/GPT-SoVITS'
-#       refAudio: 'D:/path/to/voice.wav'
-#       promptText: '参考音频里逐字说的那句话'
+#       # voice: male          # 换内置音色：ja（默认）/ female / male
+#       # refAudio: 'D:/path/to/voice.wav'
+#       # promptText: '参考音频里逐字说的那句话'
 #
 - insert:
     - id: gsv-local
       name: 'dsh-gsv-local'
       config:
-        # GPT-SoVITS 运行时根目录，里面要有 api_v2.py 和 runtime/python.exe
+        # 唯一必填：GPT-SoVITS 运行时根目录，里面要有 api_v2.py 和 runtime/python.exe
         runtimeDir: ''
-        # 参考音频（8–10 秒单人干净录音），决定音色
+        # 内置音色：ja（默认，日语）｜ female ｜ male（后两个是中文）
+        voice: ''
+        # 留空 = 用内置默认音色。填自己的，两项必须成对。
         refAudio: ''
-        # 参考音频里逐字说的内容，必须一字不差
         promptText: ''
         # 参考音频的语言 / 合成文本的语言
         promptLang: ja

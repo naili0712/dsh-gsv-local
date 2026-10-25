@@ -13,8 +13,13 @@
 import { spawn, execFile } from 'node:child_process'
 import { createServer } from 'node:http'
 import { connect } from 'node:net'
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { gunzipSync } from 'node:zlib'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
 
 const DEFAULTS = {
   // 空 = 必须由配置填。仓库里不留任何人的本机路径。
@@ -22,13 +27,58 @@ const DEFAULTS = {
   pythonExe: 'runtime/python.exe',
   engineScript: 'api_v2.py',
   configRel: 'GPT_SoVITS/configs/tts_infer_v5turbo.yaml',
+  // refAudio / promptText 留空时，自动用包内自带的默认音色（开箱即用）。
   refAudio: '',
   promptText: '',
+  // 内置音色：female（默认）｜ male ｜ dfy。填了 refAudio 就忽略它。
+  voice: '',
   promptLang: 'ja',
   textLang: 'ja',
   enginePort: 9880,
   proxyPort: 9881,
   bootTimeoutMs: 180000,
+}
+
+/**
+ * 包内自带三段参考音频（压缩存放，启动时解压到 ~/.dsh/gsv-local/voices/）。
+ * 这样陌生人 clone 下来就能说话，不必先自己录一段 8–10 秒的参考。
+ *
+ * 为什么是 .wav.gz 而不是 zip：Node 自带 zlib，gunzip 一行搞定，
+ * 不引依赖也不手写 zip 解析。wav 是 PCM，压缩率本来就只有 7% 左右。
+ *
+ * 来源与许可见 assets/default-voice/NOTICE.md —— 三段都不是真人录音。
+ */
+const BUILTIN_VOICES = {
+  ja: { gz: 'ja.wav.gz', text: 'ja.txt' },
+  female: { gz: 'female.wav.gz', text: 'female.txt' },
+  male: { gz: 'male.wav.gz', text: 'male.txt' },
+}
+const FALLBACK_VOICE = 'ja'
+
+/** 把内置音色解压到用户目录，返回 { refAudio, promptText }；拿不到就返回 null。 */
+export function materializeBuiltinVoice(name) {
+  const pick = BUILTIN_VOICES[name] ? name : FALLBACK_VOICE
+  const spec = BUILTIN_VOICES[pick]
+  const srcDir = join(HERE, 'assets', 'default-voice')
+  const gzPath = join(srcDir, spec.gz)
+  if (!existsSync(gzPath)) return null
+
+  const outDir = join(homedir(), '.dsh', 'gsv-local', 'voices')
+  const wavPath = join(outDir, `${pick}.wav`)
+  try {
+    const wav = gunzipSync(readFileSync(gzPath))
+    // 幂等：已经解压过且大小一致就不重复写盘
+    if (!existsSync(wavPath) || readFileSync(wavPath).length !== wav.length) {
+      mkdirSync(outDir, { recursive: true })
+      writeFileSync(wavPath, wav)
+    }
+  } catch {
+    return null
+  }
+
+  const txtPath = join(srcDir, spec.text)
+  const promptText = existsSync(txtPath) ? readFileSync(txtPath, 'utf8').trim() : ''
+  return { refAudio: wavPath, promptText }
 }
 
 /** 端口通不通。 */
@@ -80,6 +130,21 @@ export function apply(ctx, config) {
   const runtimeDir = cfg.runtimeDir
   const pythonPath = join(runtimeDir, cfg.pythonExe)
   const scriptPath = join(runtimeDir, cfg.engineScript)
+
+  // 开箱即用：refAudio / promptText 留空时，用包内自带的默认音色。
+  // 显式填了就一律以配置为准 —— 不覆盖用户自己的参考音频。
+  let refAudio = cfg.refAudio
+  let promptText = cfg.promptText
+  if (!refAudio || !promptText) {
+    const builtin = materializeBuiltinVoice(cfg.voice || FALLBACK_VOICE)
+    if (builtin) {
+      if (!refAudio) refAudio = builtin.refAudio
+      if (!promptText) promptText = builtin.promptText
+      ctx.logger?.info?.(`[gsv-local] 使用内置音色：${cfg.voice || FALLBACK_VOICE}`)
+    } else {
+      ctx.logger?.warn?.('[gsv-local] 没找到内置音色，且 refAudio/promptText 未填 —— 这次念不出声')
+    }
+  }
 
   let child = null
   let proxy = null
@@ -149,8 +214,8 @@ export function apply(ctx, config) {
         const payload = {
           text,
           text_lang: cfg.textLang,
-          ref_audio_path: cfg.refAudio,
-          prompt_text: cfg.promptText,
+          ref_audio_path: refAudio,
+          prompt_text: promptText,
           prompt_lang: cfg.promptLang,
           media_type: 'wav',
           speed_factor: typeof body.speed === 'number' && body.speed > 0 ? body.speed : 1.0,
@@ -185,8 +250,8 @@ export function apply(ctx, config) {
     const payload = {
       text,
       text_lang: cfg.textLang,
-      ref_audio_path: cfg.refAudio,
-      prompt_text: cfg.promptText,
+      ref_audio_path: refAudio,
+      prompt_text: promptText,
       prompt_lang: cfg.promptLang,
       media_type: 'wav',
       speed_factor: typeof speed === 'number' && speed > 0 ? speed : 1.0,

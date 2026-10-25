@@ -50,27 +50,51 @@ dsh plugin add dsh-gsv-local
 
 ---
 
-## 配置（三个必填）
+## 配置（只有一项必填）
+
+装完只要能说话，你只需要填 `runtimeDir`。参考音频和台本都不用准备 ——
+包里自带三段默认音色，第一次启动时自动解压到 `~/.dsh/gsv-local/voices/`。
 
 编辑你的 profile 的 `cordis.patch.yml`，按 `id: gsv-local` 覆盖：
 
 ```yaml
 - id: gsv-local
   config:
-    runtimeDir: 'D:/path/to/GPT-SoVITS'   # 含 api_v2.py 的目录
-    refAudio: 'D:/path/to/voice.wav'      # 参考音频，决定音色
-    promptText: '参考音频里说的那句话'      # 逐字，差一个字音色就漂
+    runtimeDir: 'D:/path/to/GPT-SoVITS'   # 唯一必填：含 api_v2.py 的目录
+```
+
+想换音色就加一行（`ja` 默认 / `female` / `male`）：
+
+```yaml
+    voice: male
+```
+
+要换成自己的声音，才需要这两个，而且必须成对：
+
+```yaml
+    refAudio: 'D:/path/to/voice.wav'      # 8–10 秒单人干净录音
+    promptText: '参考音频里逐字说的那句话'  # 差一个字音色就漂
 ```
 
 | 字段 | 说明 |
 |---|---|
-| `runtimeDir` | GPT-SoVITS 运行时根目录，里面要有 `api_v2.py` 和 `runtime/python.exe` |
-| `refAudio` | 8–10 秒单人干净录音，决定克隆出来的音色 |
-| `promptText` | `refAudio` 里逐字说的内容，必须一字不差 |
+| `runtimeDir` | ★ 唯一必填。GPT-SoVITS 运行时根目录，里面要有 `api_v2.py` 和 `runtime/python.exe` |
+| `voice` | 内置音色：`ja`（默认，日语）/ `female` / `male`（后两个是中文）。填了 `refAudio` 就忽略它 |
+| `refAudio` | 留空 = 用内置音色。填自己的：8–10 秒单人干净录音 |
+| `promptText` | 留空 = 用内置台本。填自己的：`refAudio` 里逐字说的内容，必须一字不差 |
 | `promptLang` | 参考音频的语言（`zh` / `ja` / `en`），默认 `ja` |
 | `textLang` | 合成文本的语言，默认 `ja` |
 | `enginePort` | 默认 `9880` |
 | `proxyPort` | 默认 `9881` |
+
+### 内置音色是哪来的
+
+三段都不是真人录音，完整来源与定性见 [`assets/default-voice/NOTICE.md`](assets/default-voice/NOTICE.md)。
+
+- `ja`（默认，9.68 秒日语）：**本仓库用 GPT-SoVITS 生成的**，音色参考自一段第三方素材。它是**演绎物**，不是「无版权素材」——自身很可能无著作权，但音色来源的权利人仍在。
+- `female` / `male`（约 6 秒，中文）：由 [MOSS-VoiceGenerator](https://huggingface.co/OpenMOSS-Team/MOSS-VoiceGenerator)（Apache-2.0）按文字描述合成，未参考任何人的录音，来源链条最短。
+
+要完全干净的来源，请用后两个，或自己录一段。三段都只作默认参考音色，不用于训练任何模型。
 
 ### 关于语言的坑
 

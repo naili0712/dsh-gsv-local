@@ -13,6 +13,7 @@
 
 import { existsSync, statSync, mkdirSync, createWriteStream } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { argv } from 'node:process'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -66,20 +67,28 @@ function check(config) {
     add(existsSync(cfgDir), 'GPT_SoVITS/configs', cfgDir)
   }
 
-  const audio = config.refAudio
-  add(!!audio, 'refAudio', audio || '未填 —— 参考音频决定音色')
-  if (audio && existsSync(audio)) {
-    const seconds = Number(process.env.GSV_REF_SECONDS || 0)
-    const size = Math.round(statSync(audio).size / 1024)
-    add(true, '参考音频', `${audio}（${size} KB${seconds ? `，约 ${seconds} 秒` : ''}）`)
-  } else if (audio) {
-    add(false, '参考音频', `${audio} 不存在`)
-  }
-
+  // 参考音色：留空 = 用包内自带的那段（开箱即用）；填了就检查你自己的那份。
+  const voice = (config.voice || '').trim() || 'ja'
+  const builtinPath = fileURLToPath(new URL(`../assets/default-voice/${voice}.wav.gz`, import.meta.url))
+  const hasBuiltin = existsSync(builtinPath)
+  const audio = (config.refAudio || '').trim()
   const text = (config.promptText || '').trim()
-  add(!!text, 'promptText', text ? `「${text}」` : '未填 —— 必须是参考音频里逐字说的内容')
-  add(config.promptLang && config.promptLang !== '', 'promptLang', config.promptLang || 'ja')
-  add(config.textLang && config.textLang !== '', 'textLang', config.textLang || 'ja')
+
+  if (!audio && !text) {
+    add(hasBuiltin, '参考音色', hasBuiltin ? `内置 ${voice}（装上即可说话）` : `内置 ${voice} 缺失，且 refAudio 未填`)
+  } else {
+    add(!!audio, 'refAudio', audio || '填了 promptText 却没填 refAudio —— 两项必须成对')
+    if (audio && existsSync(audio)) {
+      const seconds = Number(process.env.GSV_REF_SECONDS || 0)
+      const size = Math.round(statSync(audio).size / 1024)
+      add(true, '参考音频', `${audio}（${size} KB${seconds ? `，约 ${seconds} 秒` : ''}）`)
+    } else if (audio) {
+      add(false, '参考音频', `${audio} 不存在`)
+    }
+    add(!!text, 'promptText', text ? `「${text}」` : '填了 refAudio 却没填 promptText —— 两项必须成对')
+  }
+  add(true, 'promptLang', config.promptLang || 'ja')
+  add(true, 'textLang', config.textLang || 'ja')
 
   return rows
 }

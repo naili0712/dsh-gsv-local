@@ -1,9 +1,9 @@
 {
   "name": "dsh-gsv-local",
-  "version": "0.2.0",
+  "version": "0.3.1",
   "private": false,
   "type": "module",
-  "description": "本地 GPT-SoVITS 发声：随 DSH 静默启停引擎，只念该说出口的那一句",
+  "description": "本地 GPT-SoVITS 发声：随 DSH 静默启停引擎，只念该说出口的那一句。自带默认音色，装上就能说话",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -23,6 +23,7 @@
     "index.js",
     "client.js",
     "cordis.patch.yml",
+    "assets/",
     "locale/*.json",
     "icon.svg",
     "scripts/",
