@@ -36,17 +36,31 @@ DSH 关闭 ──► 插件 ──► taskkill /T /F，引擎连带子进程一�
 
 ## 安装
 
+### 从 GitHub（推荐）
+
 ```bash
-dsh plugin --profile <你的 profile> add /path/to/dsh-gsv-local
+git clone https://github.com/naili0712/dsh-gsv-local.git D:/app/dsh-gsv-local
+dsh plugin --profile <你的 profile> add D:/app/dsh-gsv-local
 ```
 
-或从 profile 目录：
+⚠️ **clone 下来的目录不要删。** `dsh plugin add <本地目录>` 装的是**链接**（Windows 上是 junction），不是复制。
+删掉源目录，插件当场断掉，报错还看不出原因。别 clone 到临时目录。
+
+### 从 profile 目录
 
 ```bash
 dsh plugin add dsh-gsv-local
 ```
 
 装完重启 DSH。
+
+### 装完自检
+
+```bash
+node <clone 目录>/scripts/setup.mjs
+```
+
+它会逐项告诉你缺什么。正常情况下只有 `runtimeDir` 一项待补 —— 参考音色是包内自带的，不用你准备。
 
 ---
 

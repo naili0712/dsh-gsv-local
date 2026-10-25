@@ -10,9 +10,19 @@
     "tts",
     "gpt-sovits",
     "voice",
-    "local"
+    "local",
+    "japanese",
+    "deepseek-harness"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/naili0712/dsh-gsv-local.git"
+  },
+  "homepage": "https://github.com/naili0712/dsh-gsv-local#readme",
+  "bugs": {
+    "url": "https://github.com/naili0712/dsh-gsv-local/issues"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -32,7 +42,7 @@
   ],
   "scripts": {
     "setup": "node scripts/setup.mjs",
-    "check": "node --check index.js && node --check client.js"
+    "check": "node --check index.js && node --check client.js && node --check scripts/setup.mjs"
   },
   "dsh": {
     "bundle": {
