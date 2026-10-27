@@ -2,6 +2,27 @@
 
 格式跟 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 走，版本号跟语义化版本。
 
+## [0.4.0] - 2026-10-28
+
+### 新增
+- **语音开关**：输入框左侧工具行（表情按钮右边）多了一个喇叭按钮，点一下开 / 关。
+  开关状态存在 `~/.dsh/gsv-local/prefs.json`，重启后保持。
+- 新增两个同源路由：`GET /dsh-gsv-local/state`（读当前状态）、`POST /dsh-gsv-local/enabled`（切换）。
+- 打开时按钮旁边显示「加载中」，引擎就绪后自动消失（每 2 秒轮询一次，上限 3 分钟）。
+
+### 变更
+- 关掉语音会把这个插件拉起的引擎一并停掉（`taskkill /T /F`），显存还回去。
+  如果引擎是外部先开的、不是插件拉起的，就不强杀，只记一条日志。
+- 关闭状态下 `/v1/audio/speech` 与 `/dsh-gsv-local/tts` 一律返回 `503`，浏览器侧也不再发起合成。
+- 喇叭按钮挂在 `conversation.input.left` 槽位，透明底 + `currentColor`，能与 `dsh-chat-wallpaper` 的底图共存。
+
+### 修复
+- `index.js` 里内置音色的注释是旧的（写 `female` 默认、还提到不存在的 `dfy`），改为 `ja` 默认。
+- 语音关闭后 `/state` 的 `engine` 不再误报 `ready`。
+
+### 已知
+- 引擎冷启动约 20–30 秒。这段时间里点开只会看到「加载中」，第一句还念不出来。
+
 ## [0.3.1] - 2026-10-26
 
 ### 新增

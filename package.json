@@ -1,6 +1,6 @@
 {
   "name": "dsh-gsv-local",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": false,
   "type": "module",
   "description": "本地 GPT-SoVITS 发声：随 DSH 静默启停引擎，只念该说出口的那一句。自带默认音色，装上就能说话",

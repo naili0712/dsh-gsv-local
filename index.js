@@ -30,7 +30,7 @@ const DEFAULTS = {
   // refAudio / promptText 留空时，自动用包内自带的默认音色（开箱即用）。
   refAudio: '',
   promptText: '',
-  // 内置音色：female（默认）｜ male ｜ dfy。填了 refAudio 就忽略它。
+  // 内置音色：ja（默认）｜ female ｜ male。填了 refAudio 就忽略它。
   voice: '',
   promptLang: 'ja',
   textLang: 'ja',
@@ -79,6 +79,34 @@ export function materializeBuiltinVoice(name) {
   const txtPath = join(srcDir, spec.text)
   const promptText = existsSync(txtPath) ? readFileSync(txtPath, 'utf8').trim() : ''
   return { refAudio: wavPath, promptText }
+}
+
+/**
+ * 语音开关的持久化。存在用户目录，不写进仓库，也不受插件升级影响。
+ * 只记一个布尔值：enabled。缺省（文件不存在 / 读坏了）都按「开」处理，
+ * 因为插件装上的默认意图就是想让它说话。
+ */
+const PREFS_DIR = join(homedir(), '.dsh', 'gsv-local')
+const PREFS_FILE = join(PREFS_DIR, 'prefs.json')
+
+function readPrefs() {
+  try {
+    const raw = JSON.parse(readFileSync(PREFS_FILE, 'utf8'))
+    return raw && typeof raw === 'object' ? raw : {}
+  } catch {
+    return {}
+  }
+}
+
+function writePrefs(patch) {
+  try {
+    const next = { ...readPrefs(), ...patch }
+    mkdirSync(PREFS_DIR, { recursive: true })
+    writeFileSync(PREFS_FILE, JSON.stringify(next, null, 2), 'utf8')
+    return next
+  } catch {
+    return null
+  }
 }
 
 /** 端口通不通。 */
@@ -149,6 +177,10 @@ export function apply(ctx, config) {
   let child = null
   let proxy = null
   let disposed = false
+  // 语音开关：持久化在用户目录，默认开。关掉时连引擎一起停，把显存还回去。
+  let enabled = readPrefs().enabled !== false
+  // 同一时刻只允许一次启动，避免连点两次把引擎拉起来两份。
+  let starting = null
   const routesOff = []
   const debugLog = []
 
@@ -184,6 +216,43 @@ export function apply(ctx, config) {
     return { started: true, error: `等待 ${cfg.bootTimeoutMs} ms 仍未就绪` }
   }
 
+  /** 开关打开时才允许拉引擎；并发调用共用同一次启动。 */
+  async function startEngine() {
+    if (!enabled) return { skipped: true, reason: '语音已关闭' }
+    if (starting) return starting
+    starting = ensureEngine()
+    try {
+      return await starting
+    } finally {
+      starting = null
+    }
+  }
+
+  /** 关语音时把引擎收掉，显存还回去。只杀自己拉起来的那份。 */
+  function stopEngine() {
+    if (child && child.pid) {
+      killTree(child.pid)
+      ctx.logger?.info?.('[gsv-local] 语音关闭，引擎已停止')
+      child = null
+      return true
+    }
+    ctx.logger?.info?.('[gsv-local] 语音关闭；引擎不是本插件拉起的，未强杀')
+    return false
+  }
+
+  /** 当前状态，给浏览器半身的开关读。 */
+  async function currentState() {
+    const up = await probe(cfg.enginePort)
+    return {
+      enabled,
+      // 关了就是 off —— 哪怕 9880 上还有别人拉起的引擎在跑，对用户来说语音就是关的
+      engine: enabled ? (up ? 'ready' : 'starting') : 'off',
+      voice: cfg.voice || FALLBACK_VOICE,
+      enginePort: cfg.enginePort,
+      proxyPort: cfg.proxyPort,
+    }
+  }
+
   /** OpenAI 兼容的 /v1/audio/speech → GPT-SoVITS /tts。 */
   function startProxy() {
     const server = createServer(async (req, res) => {
@@ -192,12 +261,18 @@ export function apply(ctx, config) {
 
         if (url.startsWith('/health')) {
           const up = await probe(cfg.enginePort)
-          return json(res, 200, { ok: true, engine: up ? 'ready' : 'starting', enginePort: cfg.enginePort })
+          return json(res, 200, {
+            ok: true,
+            enabled,
+            engine: up ? 'ready' : enabled ? 'starting' : 'off',
+            enginePort: cfg.enginePort,
+          })
         }
 
         if (!url.startsWith('/v1/audio/speech')) {
           return json(res, 404, { error: 'only /v1/audio/speech and /health are served here' })
         }
+        if (!enabled) return json(res, 503, { error: 'voice disabled' })
         if (req.method !== 'POST') return json(res, 405, { error: 'POST only' })
 
         const raw = await readBody(req)
@@ -247,6 +322,7 @@ export function apply(ctx, config) {
 
   /** 把一段文字合成为 wav。代理路由和网页路由共用。 */
   async function synthesize(text, speed) {
+    if (!enabled) throw new Error('语音已关闭')
     const payload = {
       text,
       text_lang: cfg.textLang,
@@ -269,10 +345,14 @@ export function apply(ctx, config) {
   ctx.effect(() => {
     disposed = false
 
-    void ensureEngine().then((result) => {
-      if (result.error) ctx.logger?.warn?.(`[gsv-local] ${result.error}`)
-      else ctx.logger?.info?.(`[gsv-local] 引擎${result.started ? '启动' : '复用'}：${result.reason}`)
-    })
+    if (enabled) {
+      void startEngine().then((result) => {
+        if (result.error) ctx.logger?.warn?.(`[gsv-local] ${result.error}`)
+        else ctx.logger?.info?.(`[gsv-local] 引擎${result.started ? '启动' : '复用'}：${result.reason}`)
+      })
+    } else {
+      ctx.logger?.info?.('[gsv-local] 语音开关是关的，这次不拉引擎（显存留给你）')
+    }
 
     proxy = startProxy()
 
@@ -315,6 +395,7 @@ export function apply(ctx, config) {
         path: '/dsh-gsv-local/tts',
         handler: async (req, res) => {
           if (req.method !== 'POST') return json(res, 405, { error: 'POST only' })
+          if (!enabled) return json(res, 503, { error: '语音已关闭' })
           try {
             const raw = await readBody(req)
             let body = {}
@@ -328,6 +409,44 @@ export function apply(ctx, config) {
             const buf = await synthesize(text, body.speed)
             res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': buf.length })
             res.end(buf)
+          } catch (error) {
+            return json(res, 500, { error: String((error && error.message) || error) })
+          }
+        },
+      })
+
+      const offState = httpCtx.webServer.register({
+        kind: 'exact',
+        path: '/dsh-gsv-local/state',
+        handler: async (req, res) => {
+          try {
+            return json(res, 200, await currentState())
+          } catch (error) {
+            return json(res, 500, { error: String((error && error.message) || error) })
+          }
+        },
+      })
+
+      const offEnabled = httpCtx.webServer.register({
+        kind: 'exact',
+        path: '/dsh-gsv-local/enabled',
+        handler: async (req, res) => {
+          if (req.method !== 'POST') return json(res, 405, { error: 'POST only' })
+          try {
+            const raw = await readBody(req)
+            let body = {}
+            try {
+              body = raw.length ? JSON.parse(raw.toString('utf8')) : {}
+            } catch {
+              return json(res, 400, { error: 'body is not JSON' })
+            }
+            const want = body.enabled !== false
+            enabled = want
+            writePrefs({ enabled })
+            ctx.logger?.info?.(`[gsv-local] 语音开关 → ${want ? '开' : '关'}`)
+            if (!want) stopEngine()
+            else void startEngine()
+            return json(res, 200, { ok: true, ...(await currentState()) })
           } catch (error) {
             return json(res, 500, { error: String((error && error.message) || error) })
           }
@@ -357,6 +476,8 @@ export function apply(ctx, config) {
           offLatest?.()
           offLog?.()
           offTts?.()
+          offState?.()
+          offEnabled?.()
         } catch {
           /* ignore */
         }
