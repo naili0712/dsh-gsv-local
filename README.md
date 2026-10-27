@@ -4,9 +4,9 @@
 > —— 代码、文档与内置音色素材均在与 DSH 的会话协作中产出，由仓库所有者审核后发布。
 > 使用前请自行验证是否适合你的环境。
 
-把**本机 GPT-SoVITS** 接进 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的语音插件。它是一层桥，不是一个完整的 TTS 引擎。
+把**本机 GPT-SoVITS** 接入 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的语音插件。其定位为适配层，并非完整的 TTS 引擎。
 
-装上之后：DSH 启动 → 它顺手把引擎拉起来 → 我答完话，浏览器把那句该说出口的话合成成语音播出来 → DSH 关掉，引擎一起退出，显存还回去。
+工作流程如下：DSH 启动时，插件一并拉起引擎；每轮对话结束后，浏览器将待朗读的语句合成为语音并播放；DSH 关闭时，引擎随之退出，显存随之释放。
 
 ---
 
