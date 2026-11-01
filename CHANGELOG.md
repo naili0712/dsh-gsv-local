@@ -2,6 +2,13 @@
 
 格式跟 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 走，版本号跟语义化版本。
 
+## [Unreleased]
+
+### 说明
+- 本仓库曾于 2026-10-29 一度停用，2026-11-02 恢复上传。提交历史与文件完整，期间本地副本一直可用，功能未中断。
+  因此在 GitHub 上看到的仓库创建时间会晚于实际首次发布时间，Stars 与 issue 记录也已归零，均源于此。
+- 插件市场条目 `data/plugins/naili0712__dsh-gsv-local.yml` 的链接地址未变，现已重新可达。
+
 ## [0.4.0] - 2026-10-28
 
 ### 新增
