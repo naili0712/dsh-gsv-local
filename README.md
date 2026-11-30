@@ -94,7 +94,9 @@ node <clone 目录>/scripts/setup.mjs
 
 | 字段 | 说明 |
 |---|---|
-| `runtimeDir` | ★ 唯一必填项。GPT-SoVITS 运行时根目录，须包含 `api_v2.py` 与 `runtime/python.exe` |
+| `runtimeDir` | ★ 唯一必填项。GPT-SoVITS 运行时根目录，须包含 `api_v2.py` 与可用的 Python 解释器 |
+| `pythonExe` | 解释器路径。留空则按平台自动寻找（Windows：`runtime/python.exe`；macOS/Linux：`runtime/python`、`.venv/bin/python` 等）。也可直接填**绝对路径**，例如自建 venv 的 `.../venv/bin/python` |
+| `configRel` | 引擎加载的 TTS 配置，默认 `GPT_SoVITS/configs/tts_infer_v5turbo.yaml`；换成别的模型版本时改这里 |
 | `voice` | 内置音色：`ja`（默认，日语）/ `female` / `male`（后两者为中文）。指定 `refAudio` 时此项被忽略 |
 | `refAudio` | 留空则使用内置音色。自备时填 8–10 秒单人清晰录音 |
 | `promptText` | 留空则使用内置台本。自备时填 `refAudio` 中逐字对应的文本，须一字不差 |
@@ -112,11 +114,14 @@ node <clone 目录>/scripts/setup.mjs
 
 如需来源完全清晰的音色，请选用后两者，或自行录制。三段均仅作默认参考音色，不用于训练任何模型。
 
-### 语言的限制
+### 语言
 
-`textLang` 必须与待朗读文本的语言一致。以日语模型朗读中文时，汉字将按音读处理 —— 结果既不像日语，也不像正常中文。
+`textLang` 决定合成文本按哪种语言处理（`zh` / `ja` / `en` / `yue` / `ko` / `auto` …），`promptLang` 决定参考音频是哪种语言。**两者要匹配同一种语言**，跨语言会产生音读，听起来既不像日语也不像中文。
 
-这也是 client 仅朗读 `〔声〕` 行的原因，详见下文。
+- 内置音色 `ja` 对应 `promptLang: ja`，想用它就用 `textLang: ja`
+- 内置音色 `female` / `male` 的参考音频是中文，配 `promptLang: zh`、`textLang: zh`
+
+单条消息里还可以按行指定语言，见下文「朗读内容的选定」。
 
 ---
 
@@ -145,6 +150,7 @@ node scripts/setup.mjs
 
 - 高亮表示语音开启；点击后变暗表示关闭。关闭状态下当轮不合成、不播放。
 - 初次开启时，喇叭旁会出现「加载中」字样，表示引擎正在加载（约 20–30 秒）；字样消失后方可朗读第一句。
+- 引擎起不来时（`runtimeDir` 没配、解释器不存在、进程崩溃、超时没有进展），字样会变成「启动失败」，鼠标悬停可看到具体原因；**再点一下是重试**，不是关闭。
 - 开关状态保存于 `~/.dsh/gsv-local/prefs.json`，重启后保持。
 - 关闭时会一并停止由本插件拉起的引擎，释放显存。若引擎由使用者自行启动，插件不会结束其进程，仅记录一条日志。
 - 若开启状态下引擎已被关闭，插件会在下次切换开关时重新拉起。
@@ -164,13 +170,27 @@ node scripts/setup.mjs
 - `〔译〕` 行供人阅读，不参与合成
 - 缺少 `〔声〕` 行时，当轮不发声
 
-该约定是有意为之：长达三分钟的路径、表格与数字，朗读出来只是噪音；且日语模型无法朗读中文正文。
+该约定是有意为之：长达三分钟的路径、表格与数字，朗读出来只是噪音。
+
+### 按行切换语言
+
+在标记里可以指定这一行用哪种语言合成，覆盖 `textLang`：
+
+```
+〔声〕これで、ちゃんと喋れるよ。
+〔声|zh〕这句话用中文念。
+〔声|en〕This line is read in English.
+```
+
+取值与 GPT-SoVITS 的 `text_lang` 相同；写错或省略则回落到配置里的 `textLang`。
+注意音色本身仍由参考音频决定 —— 用 `ja` 音色念中文会带日语口音，想得到自然的中文请用 `female` / `male` 音色（或用自备的中文参考音频）。
 
 ---
 
 ## 已知限制
 
-- 仅在 Windows 上验证（`taskkill /T /F`、`windowsHide`）。macOS 与 Linux 理论上可行，尚未测试。
+- Windows 与 macOS 均已验证。macOS 上没有 `runtime/python.exe`，需要自建 venv 并把 `pythonExe` 指向它；退出时用进程组 SIGTERM 收掉 `api_v2` 的子进程（Windows 上仍是 `taskkill /T /F`）。Linux 未单独验证，机制与 macOS 相同。
+- 参考音频解码走 `ffmpeg` CLI。Windows 整合包自带；macOS 需要自备（例如把 `imageio-ffmpeg` 的二进制放进 venv 的 `bin`，插件会把解释器所在目录加入引擎的 `PATH`）。
 - 引擎加载约需 20–30 秒。此期间 DSH 已可使用，仅第一句需等待。
 - 若 DSH 为崩溃退出而非正常关闭，引擎进程可能残留。下次启动时插件会检测端口，若已在运行则直接复用，不会重复启动。
 - 参考音频的质量直接决定音色相似度，且没有第二次机会。

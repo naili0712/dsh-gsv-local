@@ -24,6 +24,9 @@ const REPO = 'RVC-Boss/GPT-SoVITS'
 async function loadConfig() {
   const fallback = {
     runtimeDir: '',
+    pythonExe: '',
+    configRel: 'GPT_SoVITS/configs/tts_infer_v5turbo.yaml',
+    voice: '',
     refAudio: '',
     promptText: '',
     promptLang: 'ja',
@@ -61,10 +64,22 @@ function check(config) {
   if (dir) {
     add(existsSync(dir), '目录存在', dir)
     add(existsSync(join(dir, 'api_v2.py')), 'api_v2.py', join(dir, 'api_v2.py'))
-    const py = join(dir, 'runtime', 'python.exe')
-    add(existsSync(py), 'runtime/python.exe', py)
+    // 解释器：Windows 整合包是 runtime/python.exe，macOS/Linux 通常是自建 venv
+    const pythonExe = (config.pythonExe || '').trim()
+    const candidates = pythonExe
+      ? [pythonExe]
+      : [
+          join(dir, 'runtime', 'python.exe'),
+          join(dir, 'runtime', 'python'),
+          join(dir, '.venv', 'bin', 'python'),
+          join(dir, 'venv', 'bin', 'python'),
+        ]
+    const found = candidates.find((candidate) => existsSync(candidate))
+    add(!!found, 'Python 解释器', found || `未找到；候选：${candidates.join(' / ')}`)
     const cfgDir = join(dir, 'GPT_SoVITS', 'configs')
     add(existsSync(cfgDir), 'GPT_SoVITS/configs', cfgDir)
+    const cfgFile = join(dir, config.configRel || 'GPT_SoVITS/configs/tts_infer_v5turbo.yaml')
+    add(existsSync(cfgFile), 'configRel', existsSync(cfgFile) ? cfgFile : `${cfgFile} 不存在`)
   }
 
   // 参考音色：留空 = 用包内自带的那段（开箱即用）；填了就检查你自己的那份。
