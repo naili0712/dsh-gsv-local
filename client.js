@@ -20,6 +20,12 @@ window.__ModuleLoader__.load({
     // 服务端 prefs.json 才是权威；localStorage 只做首帧兜底，避免按钮闪烁。
     const FLAG_KEY = 'dsh-gsv-local.enabled'
 
+    /** 〔声|xx〕 里允许写的语言，与 GPT-SoVITS v2 的 text_lang 一致。 */
+    const VOICE_LANGS = ['auto', 'auto_yue', 'en', 'zh', 'ja', 'yue', 'ko', 'all_zh', 'all_ja', 'all_yue', 'all_ko']
+
+    /** 合成超时：CPU 推理慢，给足空间，但别无限等。 */
+    const SYNTH_TIMEOUT_MS = 120000
+
     function readFlag() {
       try {
         const v = localStorage.getItem(FLAG_KEY)
@@ -51,20 +57,33 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** 从 markdown 里挑出该说出口的那一段。返回空串表示这条不念。 */
+    /**
+     * 从 markdown 里挑出该说出口的那一段。返回 null 表示这条不念。
+     *
+     * 朗读语言由服务端配置（promptLang / textLang）决定；这里只负责挑行，
+     * 并且可以按行覆盖语言：
+     *   〔声〕…            用默认语言念
+     *   〔声|zh〕…         这一行用中文念（zh / ja / en / auto 都行）
+     * 中文和日语别混着念 —— 语言填错，汉字会被读成音读。
+     */
     function pickSpeech(markdown) {
       const md = String(markdown || '')
-      if (!md.trim()) return ''
+      if (!md.trim()) return null
 
       // 我显式要求整条静音
-      if (/<!--\s*silent\s*-->/i.test(md)) return ''
+      if (/<!--\s*silent\s*-->/i.test(md)) return null
 
-      // 发声语言是日语，所以只念我专门写的那一行「〔声〕…」。
-      // 中文正文不能直接喂给它：日语模型会把汉字读成音读，
-      // 宁可这一轮不出声，也不念错。
-      const voiceLine = md.match(/^[〔\[（(]\s*声\s*[〕\]）)]\s*(.+)$/m)
-      if (voiceLine) return voiceLine[1].replace(/\s+/g, ' ').trim().slice(0, 120)
-      return '' // 没写发声行 = 这轮不出声
+      // 只认「〔声〕」开头那一行；[[]] 里可以写语言
+      const voiceLine = md.match(/^[〔\[（(]\s*声(?:\s*\|\s*([a-zA-Z_]{2,8}))?\s*[〕\]）)]\s*(.+)$/m)
+      if (voiceLine) {
+        // 只取标记之后的正文：换行压空格，过长截断
+        const text = voiceLine[2].replace(/\s+/g, ' ').trim().slice(0, 160)
+        if (!text) return null
+        const lang = (voiceLine[1] || '').toLowerCase()
+        // 不认识的语言标签就当没写，交给服务端的默认语言
+        return { lang: VOICE_LANGS.includes(lang) ? lang : '', text }
+      }
+      return null // 没写发声行 = 这轮不出声
     }
 
     function SpeakerIcon(props) {
@@ -122,6 +141,8 @@ window.__ModuleLoader__.load({
       // 首帧先用本地缓存放一个值，挂载后再用服务端状态校正。
       const [enabled, setEnabled] = React.useState(() => readFlag() !== false)
       const [engine, setEngine] = React.useState('')
+      // 引擎起不来时的原因：界面上要说人话，不能只留一个转圈
+      const [engineMsg, setEngineMsg] = React.useState('')
       const [busy, setBusy] = React.useState(false)
 
       React.useEffect(() => {
@@ -137,6 +158,7 @@ window.__ModuleLoader__.load({
               writeFlag(state.enabled)
             }
             if (state.engine) setEngine(state.engine)
+            if (typeof state.message === 'string') setEngineMsg(state.message)
           } catch {
             /* 服务端不可达就用本地缓存顶着 */
           }
@@ -160,7 +182,7 @@ window.__ModuleLoader__.load({
       // 引擎拉起要二十几秒，这段时间得让用户看见「在转」。
       // 只在开着、且还没就绪时轮询；就绪或关闭就停，不做无谓请求。
       React.useEffect(() => {
-        if (!enabled || engine === 'ready') return
+        if (!enabled || engine === 'ready' || engine === 'error') return
         let cancelled = false
         let timer = null
         let tries = 0
@@ -174,7 +196,9 @@ window.__ModuleLoader__.load({
               if (cancelled) return
               if (typeof state.engine === 'string') {
                 setEngine(state.engine)
-                if (state.engine === 'ready' || state.engine === 'off') return
+                if (typeof state.message === 'string') setEngineMsg(state.message)
+                // ready / off 是终点；error 也是终点 —— 再轮询也不会自己好
+                if (state.engine === 'ready' || state.engine === 'off' || state.engine === 'error') return
               }
             }
           } catch {
@@ -193,12 +217,17 @@ window.__ModuleLoader__.load({
 
       const toggle = React.useCallback(() => {
         if (busy) return
-        const next = !enabled
+        // 已经处于「启动失败」时，点一下是重试，而不是把开关关掉
+        const retry = enabled && engine === 'error'
+        const next = retry ? true : !enabled
         // 先乐观更新：按钮必须立刻响应，不能等一次往返
         setEnabled(next)
         writeFlag(next)
         // 打开时立刻进入「加载中」，让呼吸点从点击那一刻就开始
-        if (next) setEngine('starting')
+        if (next) {
+          setEngine('starting')
+          setEngineMsg('')
+        }
         setBusy(true)
         void (async () => {
           try {
@@ -212,6 +241,7 @@ window.__ModuleLoader__.load({
               setEnabled(body.enabled)
               writeFlag(body.enabled)
               if (body.engine) setEngine(body.engine)
+              if (typeof body.message === 'string') setEngineMsg(body.message)
             }
             report('toggle', { want: next, status: res.status, engine: body && body.engine })
           } catch (error) {
@@ -223,7 +253,7 @@ window.__ModuleLoader__.load({
             setBusy(false)
           }
         })()
-      }, [busy, enabled])
+      }, [busy, enabled, engine])
 
       React.useEffect(() => {
         const was = wasRef.current
@@ -245,14 +275,19 @@ window.__ModuleLoader__.load({
             if (!latest.ok || cancelled) return
             const data = await latest.json()
             const say = pickSpeech(data.text)
-            report('picked', { chars: say.length, head: say.slice(0, 40) })
+            report('picked', { chars: say?.text.length ?? 0, lang: say?.lang ?? '', head: say?.text.slice(0, 40) ?? '' })
             if (!say || cancelled) return
 
+            // CPU 上合成要几秒到十几秒：加超时，别让请求一直挂着
+            const ctrl = new AbortController()
+            const guard = setTimeout(() => ctrl.abort(), SYNTH_TIMEOUT_MS)
             const tts = await fetch('/dsh-gsv-local/tts', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ input: say }),
-            })
+              // lang 为空时交给服务端的默认朗读语言
+              body: JSON.stringify(say.lang ? { input: say.text, lang: say.lang } : { input: say.text }),
+              signal: ctrl.signal,
+            }).finally(() => clearTimeout(guard))
             report('tts', { status: tts.status })
             if (!tts.ok || cancelled) {
               if (!tts.ok) report('tts-error', { body: (await tts.text()).slice(0, 200) })
@@ -301,11 +336,16 @@ window.__ModuleLoader__.load({
 
       // 「加载中」只在明确处于 starting 时才算，避免首帧误报
       const loading = enabled && engine === 'starting'
+      // 起不来就不会再自己好了：显示失败原因，点一下可以重试
+      const failed = enabled && engine === 'error'
+      const chip = !enabled ? '' : loading ? '加载中' : failed ? '启动失败' : ''
       const label = !enabled
         ? '语音已关，点击开启'
         : loading
           ? '引擎加载中，约 20–30 秒；再点一下可取消'
-          : '语音已开，点击关闭'
+          : failed
+            ? `引擎起不来：${engineMsg || '未知原因'}（点一下重试）`
+            : '语音已开，点击关闭'
 
       return React.createElement(
         'button',
@@ -316,15 +356,15 @@ window.__ModuleLoader__.load({
           'aria-pressed': enabled ? 'true' : 'false',
           'aria-busy': loading ? 'true' : 'false',
           'data-gsv-voice': enabled ? 'on' : 'off',
-          'data-gsv-engine': loading ? 'starting' : engine || 'idle',
+          'data-gsv-engine': engine || 'idle',
           disabled: busy,
           onClick: toggle,
           style: {
             ...BUTTON_STYLE,
-            // 加载中要横向撑开，给「加载中」三个字腾位置
-            width: loading ? 'auto' : 30,
-            padding: loading ? '0 8px 0 3px' : 0,
-            gap: loading ? 4 : 0,
+            // 有状态字（加载中 / 启动失败）时要横向撑开，给它腾位置
+            width: chip ? 'auto' : 30,
+            padding: chip ? '0 8px 0 3px' : 0,
+            gap: chip ? 4 : 0,
             // 关掉时只降低不透明度，不换颜色 —— 壁纸深浅都能看清
             opacity: busy ? 0.35 : enabled ? 1 : 0.5,
             cursor: busy ? 'default' : 'pointer',
@@ -337,7 +377,7 @@ window.__ModuleLoader__.load({
           },
         },
         React.createElement(SpeakerIcon, { off: !enabled }),
-        loading
+        chip
           ? React.createElement(
               'span',
               {
@@ -349,7 +389,7 @@ window.__ModuleLoader__.load({
                   opacity: 0.85,
                 },
               },
-              '加载中',
+              chip,
             )
           : null,
       )

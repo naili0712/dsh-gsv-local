@@ -13,10 +13,10 @@
 import { spawn, execFile } from 'node:child_process'
 import { createServer } from 'node:http'
 import { connect } from 'node:net'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { gunzipSync } from 'node:zlib'
-import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { homedir, platform } from 'node:os'
+import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -24,7 +24,9 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const DEFAULTS = {
   // 空 = 必须由配置填。仓库里不留任何人的本机路径。
   runtimeDir: '',
-  pythonExe: 'runtime/python.exe',
+  // 留空 = 按平台挑默认解释器：Windows 用整合包的 runtime/python.exe，
+  // macOS / Linux 用 runtime/python（或配置里自己写绝对路径，比如 venv 的 python）。
+  pythonExe: '',
   engineScript: 'api_v2.py',
   configRel: 'GPT_SoVITS/configs/tts_infer_v5turbo.yaml',
   // refAudio / promptText 留空时，自动用包内自带的默认音色（开箱即用）。
@@ -54,6 +56,23 @@ const BUILTIN_VOICES = {
   male: { gz: 'male.wav.gz', text: 'male.txt' },
 }
 const FALLBACK_VOICE = 'ja'
+
+/** 「加载中」最多维持这么久；进程已不在时超过这个时间就认定启动失败。 */
+const STALL_MS = 3 * 60 * 1000
+
+/** GPT-SoVITS v2 认识的 text_lang 取值（见上游 TTS_Config.v2_languages）。 */
+const SUPPORTED_LANGS = ['auto', 'auto_yue', 'en', 'zh', 'ja', 'yue', 'ko', 'all_zh', 'all_ja', 'all_yue', 'all_ko']
+
+/**
+ * runtimeDir 里能用的解释器，按优先级排。
+ * Windows 整合包带 runtime/python.exe；macOS / Linux 通常是自己建的 venv。
+ */
+const PY_FALLBACKS = {
+  win32: ['runtime/python.exe', 'python.exe'],
+  darwin: ['runtime/python', '.venv/bin/python', 'venv/bin/python', 'runtime/python3'],
+  linux: ['runtime/python', '.venv/bin/python', 'venv/bin/python', 'runtime/python3'],
+  other: ['runtime/python', 'runtime/python.exe'],
+}
 
 /** 把内置音色解压到用户目录，返回 { refAudio, promptText }；拿不到就返回 null。 */
 export function materializeBuiltinVoice(name) {
@@ -126,13 +145,56 @@ function probe(port, timeout = 800) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
+/**
+ * 目录总大小，只用来判断「引擎是不是还在干活」（首次运行 api_v2 会自己下模型）。
+ * 有预算上限：几十 GB 的运行时不必每次都扫完。
+ */
+function dirSize(dir, budget = 2000) {
+  let total = 0
+  let seen = 0
+  const walk = (path) => {
+    let items
+    try {
+      items = readdirSync(path, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const item of items) {
+      if (++seen > budget) return
+      const full = join(path, item.name)
+      try {
+        if (item.isDirectory()) walk(full)
+        else total += statSync(full).size
+      } catch {
+        /* 文件正在被写，跳过即可 */
+      }
+    }
+  }
+  walk(dir)
+  return total
+}
+
 /** 连它自己的孩子一起杀：api_v2 会起 worker，光 kill 父进程会留孤儿。 */
 function killTree(pid) {
   if (!pid) return
+  // Windows 走 taskkill /T；POSIX 没有 taskkill，靠进程组（spawn 时 detached: true）
+  // 一起收掉 api_v2 拉起的 worker，否则会留孤儿占着显存/内存。
+  if (platform() === 'win32') {
+    try {
+      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => {})
+    } catch {
+      /* 已经死了就算了 */
+    }
+    return
+  }
   try {
-    execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => {})
+    process.kill(-pid, 'SIGTERM')
   } catch {
-    /* 已经死了就算了 */
+    try {
+      process.kill(pid, 'SIGTERM')
+    } catch {
+      /* 已经死了就算了 */
+    }
   }
 }
 
@@ -156,8 +218,17 @@ export const inject = ['webServer']
 export function apply(ctx, config) {
   const cfg = { ...DEFAULTS, ...(config || {}) }
   const runtimeDir = cfg.runtimeDir
-  const pythonPath = join(runtimeDir, cfg.pythonExe)
-  const scriptPath = join(runtimeDir, cfg.engineScript)
+  // 解释器：配置优先；没配就按平台猜一个能用的（Windows 整合包 / macOS、Linux 的 venv）。
+  // 配置的是绝对路径时必须原样用 —— isAbsolute 判断别省，否则会被拼到 runtimeDir 后面。
+  const pyCandidates = [cfg.pythonExe, ...(PY_FALLBACKS[platform()] || PY_FALLBACKS.other)].filter(Boolean)
+  const resolvePython = (candidate) => (isAbsolute(candidate) ? candidate : join(runtimeDir, candidate))
+  const pythonPath = pyCandidates.map(resolvePython).find(existsSync) ?? resolvePython(pyCandidates[0])
+  const scriptPath = isAbsolute(cfg.engineScript) ? cfg.engineScript : join(runtimeDir, cfg.engineScript)
+  // 别让排错变成猜谜：配置文件里写错路径时，日志里要能直接看出插件到底在拿哪个解释器。
+  ctx.logger?.info?.(
+    '[gsv-local] 运行时：' +
+      JSON.stringify({ runtimeDir, pythonExe: cfg.pythonExe, pythonPath, scriptPath, bootTimeoutMs: cfg.bootTimeoutMs }),
+  )
 
   // 开箱即用：refAudio / promptText 留空时，用包内自带的默认音色。
   // 显式填了就一律以配置为准 —— 不覆盖用户自己的参考音频。
@@ -177,6 +248,11 @@ export function apply(ctx, config) {
   let child = null
   let proxy = null
   let disposed = false
+  // 引擎为什么没起来 —— 前端要能显示「失败」，而不是永远转圈。
+  // 最后一次失败原因，以及最近一次启动时间 —— 两者决定 /state 报 error 还是 starting
+  let lastError = ''
+  let lastStartAt = 0
+  let booting = false
   // 语音开关：持久化在用户目录，默认开。关掉时连引擎一起停，把显存还回去。
   let enabled = readPrefs().enabled !== false
   // 同一时刻只允许一次启动，避免连点两次把引擎拉起来两份。
@@ -193,27 +269,113 @@ export function apply(ctx, config) {
     }
   }
 
-  /** 引擎没起就起，起了就等它可服务。返回人话状态。 */
-  async function ensureEngine() {
-    if (await probe(cfg.enginePort)) return { started: false, reason: '已在运行，直接复用' }
-    if (!existsSync(pythonPath)) return { started: false, error: `运行时不存在：${pythonPath}` }
-    if (!existsSync(scriptPath)) return { started: false, error: `引擎脚本不存在：${scriptPath}` }
+  /** 请求里带的语言；只认引擎真的支持的，其余一律回落到配置。 */
+  function pickLang(raw) {
+    const lang = String(raw ?? '').trim().toLowerCase()
+    if (!lang) return ''
+    return SUPPORTED_LANGS.includes(lang) ? lang : ''
+  }
 
-    child = spawn(
-      pythonPath,
-      [cfg.engineScript, '-a', '127.0.0.1', '-p', String(cfg.enginePort), '-c', cfg.configRel],
-      { cwd: runtimeDir, windowsHide: true, stdio: 'ignore', detached: false },
-    )
-    child.once('exit', () => {
-      child = null
-    })
+  /** 记下最后一次失败原因，并把它作为一条可展示的状态。 */
+  function fail(code, message) {
+    lastError = message
+    return { started: false, code, error: message }
+  }
 
-    const deadline = Date.now() + cfg.bootTimeoutMs
-    while (Date.now() < deadline && !disposed) {
-      if (await probe(cfg.enginePort)) return { started: true, reason: '已启动并加载完成' }
+  /** 等引擎可服务：端口通了算成功，进程没了或长时间没进展算失败。 */
+  async function waitForEngine() {
+    const idleMs = cfg.bootTimeoutMs
+    let knownSize = -1
+    let deadline = Date.now() + idleMs
+    while (!disposed) {
+      if (await probe(cfg.enginePort)) {
+        lastError = ''
+        return { started: true, reason: '已启动并加载完成' }
+      }
+      // 进程自己退了就别干等满整个超时
+      if (!child) {
+        return fail('exited', lastError || '引擎进程已退出')
+      }
+      const size = dirSize(runtimeDir)
+      if (size !== knownSize) {
+        knownSize = size
+        deadline = Date.now() + idleMs
+      } else if (Date.now() > deadline) {
+        return fail('boot-timeout', `${Math.round(idleMs / 1000)} 秒内没有进展，引擎仍未就绪`)
+      }
       await sleep(1000)
     }
-    return { started: true, error: `等待 ${cfg.bootTimeoutMs} ms 仍未就绪` }
+    return fail('cancelled', '插件已卸载，引擎启动中止')
+  }
+
+  /** 引擎没起就起，起了就等它可服务。返回人话状态。 */
+  async function ensureEngine() {
+    if (await probe(cfg.enginePort)) {
+      lastError = ''
+      // 端口上有引擎不代表能合成：参考音色缺了照样念不出声，这时要如实说
+      if (!refAudio || !promptText) {
+        return fail('no-voice', '没有可用的参考音色（refAudio / promptText 都为空，内置音色也没解出来）')
+      }
+      return { started: false, reason: '已在运行，直接复用' }
+    }
+    // 以前这里只回一句 error 就完了，前端拿不到任何状态，只能一直显示「加载中」。
+    if (!runtimeDir) {
+      return fail('not-configured', '还没配置 runtimeDir（GPT-SoVITS 根目录），引擎无从拉起')
+    }
+    if (!existsSync(pythonPath)) {
+      return fail(
+        'missing-python',
+        `运行时解释器不存在：${pythonPath}` +
+          (platform() === 'win32'
+            ? '（Windows 整合包应带 runtime/python.exe）'
+            : '（macOS/Linux 没有 runtime/python.exe，请把 pythonExe 指向 venv 里 python 的绝对路径）'),
+      )
+    }
+    if (!existsSync(scriptPath)) {
+      return fail('missing-script', `引擎脚本不存在：${scriptPath}`)
+    }
+
+    lastStartAt = Date.now()
+    lastError = ''
+    try {
+      child = spawn(
+        pythonPath,
+        [cfg.engineScript, '-a', '127.0.0.1', '-p', String(cfg.enginePort), '-c', cfg.configRel],
+        {
+          cwd: runtimeDir,
+          windowsHide: true,
+          stdio: 'ignore',
+          // 解释器所在目录塞进 PATH：GPT-SoVITS 解码参考音频要调 ffmpeg，
+          // macOS 上没有系统 ffmpeg，就装在同一个 venv 的 bin 里。
+          env: {
+            ...process.env,
+            PATH: `${dirname(pythonPath)}${platform() === 'win32' ? ';' : ':'}${process.env.PATH ?? ''}`,
+          },
+          // POSIX 下独立进程组，退出时能把 api_v2 的 worker 一起收掉
+          detached: platform() !== 'win32',
+        },
+      )
+      const spawned = child
+      spawned.once('error', (error) => {
+        lastError = `引擎进程起不来：${error.message}`
+      })
+      // 退出只负责把 child 清掉并记下原因；判定失败交给 waitForEngine，
+      // 这样状态翻成 error 的时机只有一处，不会两边打架。
+      spawned.once('exit', (code, signal) => {
+        if (child === spawned) child = null
+        lastError = `引擎启动即退出（code=${code} signal=${signal}）`
+      })
+    } catch (error) {
+      return fail('spawn-failed', `引擎进程起不来：${(error && error.message) || error}`)
+    }
+
+    // 等就绪：超时按「有没有进展」算，见 waitForEngine
+    booting = true
+    try {
+      return await waitForEngine()
+    } finally {
+      booting = false
+    }
   }
 
   /** 开关打开时才允许拉引擎；并发调用共用同一次启动。 */
@@ -243,13 +405,33 @@ export function apply(ctx, config) {
   /** 当前状态，给浏览器半身的开关读。 */
   async function currentState() {
     const up = await probe(cfg.enginePort)
+    // ready > error > starting。前端据此决定是「加载中」还是「启动失败」；
+    // stalled 兜底进程已消失却没来得及记错误的情况。
+    const stalled = !booting && !child && lastStartAt !== 0 && Date.now() - lastStartAt > STALL_MS
+    let engine = 'off'
+    let message = ''
+    if (enabled) {
+      if (up) {
+        engine = 'ready'
+      } else if (lastError) {
+        engine = 'error'
+        message = lastError
+      } else if (stalled) {
+        engine = 'error'
+        message = '引擎进程已退出，未能就绪（点一下重试）'
+      } else {
+        engine = 'starting'
+      }
+    }
     return {
       enabled,
-      // 关了就是 off —— 哪怕 9880 上还有别人拉起的引擎在跑，对用户来说语音就是关的
-      engine: enabled ? (up ? 'ready' : 'starting') : 'off',
+      engine,
+      message,
       voice: cfg.voice || FALLBACK_VOICE,
       enginePort: cfg.enginePort,
       proxyPort: cfg.proxyPort,
+      python: pythonPath,
+      startedAt: lastStartAt || null,
     }
   }
 
@@ -260,12 +442,13 @@ export function apply(ctx, config) {
         const url = req.url || '/'
 
         if (url.startsWith('/health')) {
-          const up = await probe(cfg.enginePort)
+          const state = await currentState()
           return json(res, 200, {
-            ok: true,
-            enabled,
-            engine: up ? 'ready' : enabled ? 'starting' : 'off',
-            enginePort: cfg.enginePort,
+            ok: state.engine !== 'error',
+            enabled: state.enabled,
+            engine: state.engine,
+            message: state.message,
+            enginePort: state.enginePort,
           })
         }
 
@@ -288,7 +471,8 @@ export function apply(ctx, config) {
 
         const payload = {
           text,
-          text_lang: cfg.textLang,
+          // OpenAI 客户端不认识 text_lang，这里允许用 lang / language 覆盖
+          text_lang: pickLang(body.lang ?? body.language) || cfg.textLang,
           ref_audio_path: refAudio,
           prompt_text: promptText,
           prompt_lang: cfg.promptLang,
@@ -321,11 +505,11 @@ export function apply(ctx, config) {
   }
 
   /** 把一段文字合成为 wav。代理路由和网页路由共用。 */
-  async function synthesize(text, speed) {
+  async function synthesize(text, speed, lang) {
     if (!enabled) throw new Error('语音已关闭')
     const payload = {
       text,
-      text_lang: cfg.textLang,
+      text_lang: pickLang(lang) || cfg.textLang,
       ref_audio_path: refAudio,
       prompt_text: promptText,
       prompt_lang: cfg.promptLang,
@@ -406,7 +590,7 @@ export function apply(ctx, config) {
             }
             const text = String(body.input ?? body.text ?? '').trim()
             if (!text) return json(res, 400, { error: 'missing input' })
-            const buf = await synthesize(text, body.speed)
+            const buf = await synthesize(text, body.speed, body.lang)
             res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': buf.length })
             res.end(buf)
           } catch (error) {
